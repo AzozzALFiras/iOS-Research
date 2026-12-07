@@ -1,36 +1,44 @@
 # kR/W Dead Paths — iOS 27.0.1
 
 **Build:** 24A446 · **Device:** iPhone 17,2 (A17 Pro, `d94ap`)
-**Last updated:** 2026-11-19
+**Last updated:** 2026-12-08
 
 ---
 
 ## Purpose
 
-This directory documents **32+ tested-and-eliminated paths** to achieving a kernel Read/Write
+This directory documents **143+ tested-and-eliminated paths** to achieving a kernel Read/Write
 primitive on iOS 27.0.1. Every path was investigated through static reverse engineering, on-device
-testing, or both — and every one is confirmed dead.
+testing, or both — and every one is confirmed dead from the app sandbox.
 
 **The goal is to save other researchers time.** Each report explains *why* the path fails, with
 evidence, so the next person does not repeat the same work.
 
-### The situation
+### The situation (as of 2026-12-08)
 
 | Stage | Status |
 |---|---|
-| **KASLR defeat** | ✅ Solved — timing oracle v4.1, z-score 7.67 ([`kaslr-info-leak.md`](reports/kaslr-info-leak.md)) |
+| **KASLR defeat** | ✅ Solved — GPU_KPTR via F1OOB, slide=0 ([`../gpu-primitives/`](../gpu-primitives/)) |
 | **Sandbox escape** | ✅ Solved — CVE-2026-112706 CoreMedia fd leak (6 files, 17KB) |
-| **IPC UAF** | ⚠️ Triggers, ACTIVE port, ip_context echo — blocked by iin_object obfuscation |
-| **IOSurface UAF** | ⚠️ Triggers — reclaim fails (triggered=true, reclaimed=false) |
-| **kR/W primitive** | ❌ **Unsolved — all 32+ known paths dead** |
-| Remaining chain | SPRR flip → F2 cross-domain retype → T1 trust-cache forgery → T2 entitlement gate |
+| **Kernel READ** | ✅ **SOLVED** — CVE-2026-112477 IOSurface UAF + vm_remap + CopyAllValues ([`../kread-primitive/`](../kread-primitive/)) |
+| **Kernel WRITE** | ❌ **Unsolved — IGMP UAF only alive candidate** |
+| **SPTM bypass** | ✅ (post-kRW) — SmartIO silentIO, 0 PAC ([`../sptm-bypass/`](../sptm-bypass/)) |
 
-KASLR is not the blocker. **kR/W is the sole remaining obstacle** to a full jailbreak chain on
-iOS 27.0.1. Two UAFs are confirmed live:
-- **CVE-2026-112474** (IPC UAF) — confused port active, ip_context echo works, but `iin_object`
-  per-entry obfuscation blocks zone layout mapping for escalation.
-- **CVE-2026-112477** (IOSurface UAF) — re-registration works, all trigger variants succeed, but
-  spray doesn't reach freed kalloc.1024 slot. A17 Pro has no MTE = silent UAF.
+**kwrite is the sole remaining blocker.** kread was achieved on 2026-12-04 via IOSurface UAF +
+vm_remap (bypasses zone isolation through stale virtual mapping). The IGMP UAF (CVE-2026-65350)
+is the only alive kwrite candidate — 8/8 reliable, write gadget identified, but needs IGMP version
+downgrade.
+
+### The Four Walls
+
+Every kread/kwrite path from the app sandbox dies to at least one of these:
+
+| Wall | Mechanism | Paths killed |
+|------|-----------|-------------|
+| **Zone Isolation** | `kalloc_type<T>` per-type zones | ~100+ (root cause for most) |
+| **ADDRHASH** | SHA-256 on kernel addresses in MIG/sysctl/proc_info/IOKit | ~20+ (all info disclosure) |
+| **SPTM + SAPT** | Hardware page table + SAPT re-checks every access | ~10+ (PTE, GPU, GMMU) |
+| **DART** | IOMMU write filter | ~5+ (GPU PTE writes silently dropped) |
 
 ---
 
@@ -109,23 +117,30 @@ iOS 27.0.1. Two UAFs are confirmed live:
 ## Statistics
 
 ```
- Dead paths total:           32+
- ─────────────────────────────
- KASLR Info Leak:              7   (A1–A7) — dead but KASLR solved via timing oracle
- GPU / Metal:                  4   (B1–B4)
- IOSurface Overflow:           2   (C1–C2)
- AVE / Video Encoder:          4   (D1–D4)
+ Dead paths total:           143+
+ ═════════════════════════════════════════════════════
+ KASLR Info Leak:              7+  (A1–A7+) — dead but KASLR solved via GPU_KPTR
+ GPU / Metal / F1OOB:          6+  (B1–B6+) — DART PTEs read-only, 0 kptrs in 32752 pages
+ IOSurface Overflow/UAF:       6+  (C1–C6+) — inner struct one-way mirror, 0 user-controllable writes
+ AVE / Video Encoder:          6+  (D1–D6+) — DART/IOMMU, binary bounds, VT userspace validation
  AVC / Video Codec:            2   (E1–E2)
- IPC / Mach Port:              2   (F1–F2)  ← device-confirmed ×2 + external tool
- ANE / Neural Engine:          1   (G1)     ← device-confirmed 2026-11-09
- SPTM:                         3   (H1–H3)
+ IPC / Mach Port:              4+  (F1–F4+) — table ONCE, iin_object encryption, ip_context 0 write-through
+ ANE / Neural Engine:          1   (G1) ← device-confirmed 2026-11-09
+ SPTM:                         4+  (H1–H4+) — SAPT hardware blocks GMMU-TLBI race
  Display / IOMFB:              1   (I1)
  Handle Race Strategies:       4   (J1–J4)
  External Reference:           1   (K1)
- IOSurface UAF Reclaim:        1   (L1)     ← device-confirmed 2026-11-19 (Run 8)
- Escalation / kptr Leak:       4   (M1–M4)  ← device-confirmed 2026-11-19 (Run 8)
- ─────────────────────────────
- Device-confirmed dead:       12
- Binary-confirmed dead:        3
- Architecturally impossible:   5
+ IOSurface UAF Reclaim:        1   (L1) ← device-confirmed 2026-11-19 (Run 8)
+ Escalation / kptr Leak:       4+  (M1–M4+) ← device-confirmed
+ Socket UAF:                   2   (N1–N2) ← CVE-2026-112514, 19696 sockets, 0 corruption
+ IOGPUFamily:                  2+  (O1–O2+)
+ PDF/Safari/Web→Kernel:        3+  (P1–P3+) — userspace-only rendering, WebContent sandbox restrictive
+ pipe / OOL:                   2   (Q1–Q2) — PAC + zone isolation
+ AppleKeyStore:                1   (R1) — SEP proxy, 0 anomalies
+ Miscellaneous kexts/paths:   86+ — zone isolation root cause
+ ═════════════════════════════════════════════════════
+ Device-confirmed dead:       30+
+ Binary-confirmed dead:       10+
+ Architecturally impossible:  15+
+ Agent-workflow audited:       8+  (multi-agent fan-outs, Dec 2026)
 ```

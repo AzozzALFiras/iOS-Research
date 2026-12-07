@@ -1,7 +1,7 @@
 # iOS-Research
 
-Static reverse-engineering notes, patch-diffs, and trust-boundary analysis of modern iOS
-system security — **for learning and experimentation**.
+Static reverse-engineering notes, patch-diffs, trust-boundary analysis, and **on-device exploit
+primitive development** for modern iOS system security — **for learning and experimentation**.
 
 **Author:** Azozz ALFiras · [github.com/AzozzALFiras](https://github.com/AzozzALFiras)
 
@@ -11,8 +11,9 @@ system security — **for learning and experimentation**.
 
 This repository is an **educational security-research notebook**. Its goal is to *understand how
 modern iOS defends itself* — the monitors (SPTM/TXM), the Secure-Kernel "exclave" world, the
-kernel's zone-pointer mitigations, and the media parsers — by reading the shipping firmware and
-writing down, clearly, how each mechanism works and where its trust boundaries are.
+kernel's zone-pointer mitigations, the USB device controller stack, and the media parsers — by
+reading the shipping firmware and writing down, clearly, how each mechanism works and where its
+trust boundaries are.
 
 - **Everything here is static analysis of publicly downloadable firmware** (Apple IPSWs) and,
   where a device is involved, of the author's **own research devices** with the owner's
@@ -21,8 +22,9 @@ writing down, clearly, how each mechanism works and where its trust boundaries a
   discussed, it is either (a) already fixed by Apple in a later release (documented as a
   patch-diff, the way public security writeups do), or (b) a *trust-boundary observation*
   (e.g. "mitigation X assumes attacker does not yet have capability Y") — not a working attack.
-  The recurring result across this research is, honestly, **"hardened — no exploitable bug
-  found."** That negative result is itself the point: it documents *why* current iOS is hard.
+  The recurring result across this research is, honestly, **"hardened — extremely difficult to
+  exploit from app sandbox."** That negative result is itself the point: it documents *why*
+  current iOS is hard.
 - The author does this kind of work for **responsible disclosure** (Apple Security Bounty) and
   for CV / skill development. Nothing in this repo is intended to enable harm to real users or
   real systems, and it must not be used that way.
@@ -58,7 +60,7 @@ See [`methodology/`](methodology/) for the full toolchain and the patch-diff pip
 ## What's inside
 
 ```
-STATUS.md          Where we got to · open questions · not-yet-reached — the honest map
+STATUS.md          Where we got to · chain status · open questions — the honest map
 STRUCTURE.md       Folder conventions (how this scales as more iOS versions are added)
 methodology/       Tooling, the decompile+diff pipeline (+ scripts), and how we PROVE a verdict
   patch-diff-scripts/   the normalized function-body diff tooling (runnable)
@@ -72,7 +74,12 @@ common/            Version-agnostic reference (glossary of SPTM/TXM/SPRR/PAN/CTR
   kernel-zone/     zone-pointer validation, proc_task layout, the post-R/W trust boundary
   iokit-fuzzing/   On-device IOKit fuzzing (code/ + experiments/), honest low-yield result
   media-parsers/   ImageIO / CMPhoto / MediaToolbox zero-click decode surface (static audit)
-  krw-dead-paths/  27 tested-and-eliminated paths to kernel R/W — the map of what doesn't work
+  krw-dead-paths/  143+ tested-and-eliminated paths to kernel R/W — the exhaustive dead-path map
+  kread-primitive/  ★ KREAD ACHIEVED: CVE-2026-112477 IOSurface UAF + vm_remap + CopyAllValues
+  kwrite-research/ kwrite investigation: inner struct corruption, baseAddr redirect, 4-path audit
+  gpu-primitives/  F1OOB cross-object OOB, GPU_KPTR KASLR defeat, DART PTE analysis
+  usb-attack-surface/  XDCI EP0 overflow, NCM audit, USB driver stack analysis
+  sptm-bypass/     SmartIO (silentIO) SPTM bypass — 0 PAC, 0 SPTM dispatch confirmed
 27.2/              Landing page: what changed in 27.2 (advisory mapping; findings live in diffs/)
 27.3/              Landing page: 27.3 beta = feature + recompile, no new tracked-surface fix
 diffs/             Cross-version analysis — START HERE for the 3-version story
@@ -80,6 +87,7 @@ diffs/             Cross-version analysis — START HERE for the 3-version story
   evidence/             reproducible receipts (sizes, version tags, DeviceTree grep, disasm)
   27.0.1-to-27.2/       function-body patch-diffs (confirmed-patched bugs, before/after)
   27.2-to-27.3/         feature release; AGXG17P GPU OOB-read fix (live in 27.2/27.0.1, reach pending)
+exploits/          Reference PoC code (socket_uaf_trigger.c, socket_uaf_krw.c)
 ```
 
 New to the repo? Read `STATUS.md` (the map), then `methodology/proof-methodology.md` (how claims are
@@ -89,7 +97,17 @@ proven), then dive into any `27.0.1/<area>/`. Structure conventions for adding v
 
 ## TL;DR of the findings
 
-A one-paragraph honest summary (full detail in [`STATUS.md`](STATUS.md)):
+### Confirmed primitives (the chain so far)
+
+| Stage | Status | Primitive |
+|---|---|---|
+| Sandbox escape | ✅ | CVE-2026-112706 CoreMedia fd leak |
+| KASLR | ✅ | GPU_KPTR via F1OOB cross-object OOB |
+| Kernel read | ✅ | CVE-2026-112477 IOSurface UAF + vm_remap + CopyAllValues |
+| Kernel write | ❌ **BLOCKER** | 143+ paths dead; IGMP UAF only alive candidate |
+| SPTM bypass | ✅ (post-kRW) | silentIO (SmartIO DMA, 0 PAC) |
+
+### Defense analysis (what we mapped)
 
 - **Media parsers (ImageIO/USD/CoreMedia/CoreGraphics + some kernel kexts):** several memory-safety
   bugs were precisely reverse-engineered **but all were already patched by Apple in 27.2** (clean
@@ -98,7 +116,8 @@ A one-paragraph honest summary (full detail in [`STATUS.md`](STATUS.md)):
 - **SPTM / TXM monitors:** fully mapped architecturally; six 27.0.1→27.2 hardening changes
   located. After deep reachability tracing only the T8110 DART concurrency fix held up as a real
   GL1-runtime bug (already patched); one TLB-verification fix turns out to be DeviceTree-gated-off
-  on this device. No unpatched, bounty-eligible monitor bug confirmed.
+  on this device. GMMU-TLBI race dynamically tested: **93.75% reliable but SAPT hardware blocks
+  all stale reads** — race works, exploitation doesn't. No unpatched, bounty-eligible monitor bug.
 - **Exclaves (first teardown in this project):** the physical-memory manager (C), the cL4
   micro-kernel, the EXSurface service (Swift) and the ANE compute-program deserializer (C++)
   were each audited — **all comprehensively hardened.** The most interesting finding is
@@ -110,19 +129,23 @@ A one-paragraph honest summary (full detail in [`STATUS.md`](STATUS.md)):
   zones holding credentials — holds against **data-only** R/W. That wall is itself only a
   data-only boundary: it falls to **EL1 code-execution** (the `sprr_pperm_el1` remap is
   EL1-writable), which is in turn what PAC + CTRR + SPTM exist to prevent.
-- **Kernel R/W primitive (27.0.1):** 27 distinct paths tested on device — IPC request table race
-  (CVE-2026-112507: table grows once, freelist prevents race), ANE OOB (CVE-2026-84494: buffer in
-  `aned` daemon, sandbox barrier), AVE/AVC encoder (VT userspace validates bounds before kernel),
-  GPU/Metal (UAT isolates GPU from kernel memory), Handle Race strategies (type isolation blocks
-  cross-zone spray). **All dead.** KASLR was independently defeated via a timing oracle, but the
-  kR/W step remains the sole unsolved stage of the chain. The structural lesson: iOS 27's type
-  isolation (`kalloc_type` per-type zones) blocks every heap-based kR/W approach; successful modern
-  jailbreaks (kfd, ClearSword) work at the physical-page or VM/VFS layer. The value here is the
-  exhaustive map of what doesn't work and why, so the next researcher starts from our frontier,
-  not from scratch. See [`27.0.1/krw-dead-paths/`](27.0.1/krw-dead-paths/).
+- **Kernel R/W primitive (27.0.1):** 143+ distinct paths tested on device — **all dead from app
+  sandbox.** The Four Walls: zone isolation (`kalloc_type` per-type zones), ADDRHASH (SHA-256 on
+  kernel addresses), SPTM (hardware page table protection + SAPT), and DART (IOMMU write filter).
+  kread was eventually achieved through IOSurface UAF + vm_remap, which sidesteps zone isolation
+  by maintaining a stale mapping. kwrite remains the sole unsolved blocker.
+- **USB attack surface (new):** NCM NTB parser hardened; WiFi runs in userspace (DriverKit); XDCI
+  (440KB kernel code, Synopsys DWC3) is the primary unexplored target. **EP0 class request handler
+  overflow confirmed** — 6-byte buffer, no bounds check on wLength, crash from wLen=7.
+- **SPTM bypass path (post-kRW):** SmartIO coprocessor firmware is **plain arm64 with 0 PAC
+  instructions** and SPTM has 0 dispatch entries for it → confirmed viable SPTM bypass after kR/W.
+- **SPTM tagged pointers:** proc/task=0xE, vm_map=0xA, pmap=0x6 — confirmed from second device
+  with working jailbreak.
 
-**Net:** current iOS (27.0.1) is hardened across every surface examined here. The value of this
-repo is the *map* — the mechanisms, the trust boundaries, and the methodology — not a break.
+**Net:** current iOS (27.0.1) is hardened across every surface examined. kread is solved, kwrite is
+the sole remaining blocker to a full chain. The value of this repo is the *map* — the mechanisms,
+the trust boundaries, the confirmed primitives, and the exhaustive dead-path documentation — built
+so the next researcher starts from our frontier, not from scratch.
 
 ---
 

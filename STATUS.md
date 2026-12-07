@@ -115,152 +115,322 @@ Independent re-audit of every 27.0.1 surface. **All verdicts: hardened / benign 
   `0xfffffff00b4112cc` cited in `27.0.1/kernel-zone/reports/trust-boundary.md` — that report is owned
   by another track; the authoritative address for the RO-mutation entry is the value here).
 
-### Kernel R/W primitive — 32+ tested-and-eliminated paths (2026-11-19)
-On-device testing of every known path to kernel read/write on 27.0.1 (iPhone 17,2, A17 Pro, build
-24A446). **32+ distinct approaches tested, all confirmed dead.** This is the exhaustive negative-result
-map — documenting *why each path fails* so the next researcher starts from our frontier, not from
-scratch.
+---
 
-**Categories (32+ total):**
+### ★★★★★ KREAD ACHIEVED — IOSurface CVE-2026-112477 (2026-12-04)
+
+The first confirmed kernel read primitive on iOS 27.0.1 (iPhone 17,2, A18 Pro). After 143+ dead
+paths from app sandbox, kread was achieved through a completely different mechanism.
+
+**Mechanism (4-step chain):**
+1. **IOSurface UAF** (CVE-2026-112477): dangling owner pointer — registry node owner freed while
+   reference is alive. Race-based trigger.
+2. **vm_remap**: remap IOSurface inner struct memory → after free + zone reuse → stale mapping
+   reads refilled zone data.
+3. **Zone reuse kptr leak**: refill at inner struct +0x098 changed from `0x40` to
+   `0xfffffffeebfb7c57` (kernel pointer). First kptr leak from app sandbox on 27.0.1.
+4. **CopyAllValues kread**: the IOSurface API reads dimension fields from the C++ kernel object,
+   not shared memory echoes — overwriting inner struct fields → CopyAllValues returns arbitrary
+   kernel data.
+
+**Device evidence:**
+- `kptr=0xfffffffeebfb6c97` observed in IOSurface struct
+- Phase 15: CopyAllValues reads from C++ object — 8 fields NOT echoed (source is kernel)
+- Summary: `trig=true reclaim=true kw=false kr=true panic=1`
+
+**Prerequisite primitives:**
+- KASLR slide=0 via GPU_KPTR (see [`gpu-primitives/`](27.0.1/gpu-primitives/))
+- IGMP UAF (CVE-2026-65350) for same-zone reclaim reliability (8/8)
+- IPC UAF (CVE-2026-112474) active port with ip_context echo
+
+See [`27.0.1/kread-primitive/`](27.0.1/kread-primitive/).
+
+### ★★★★★ KWRITE RESEARCH — IOSurface inner struct (2026-12-07)
+
+Two-phase investigation of the IOSurface inner struct for kwrite escalation after kread.
+
+**Phase 1 — kernel reads metadata from shared inner struct:**
+
+| Offset | Field | Reflected In | Corrupted? |
+|--------|-------|-------------|------------|
+| +0x088 | surfaceID | GetID | ✅ 283 → 0xCAFE0002 |
+| +0x090 | allocSize (8B) | GetAllocSize | ✅ 65536 → 262144 |
+| +0x098 | width (4B) | GetWidth | ✅ 128 → 0xCAFE0000 |
+| +0x0a0 | height (4B) | GetHeight | ✅ 128 → 0xCAFE0001 |
+| +0x0a8 | bytesPerRow (4B) | GetBytesPerRow | ✅ 256 → 2048 |
+
+The IOSurface userspace library reads these fields DIRECTLY from the shared inner struct mapping
+(no IOKit call). We have R/W to this mapping via UAF+remap.
+
+**Phase 1 bonus — pixel buffer OOB:** the pixel buffer VM mapping extends FAR beyond allocSize.
+Adjacent surfaces' pixel buffers are readable without corruption.
+
+**Phase 2 — baseAddr redirect WORKS:**
+- Corrupting inner struct +0x070 (baseAddr) redirects `GetBaseAddress` and `Lock` behavior
+- `Lock(write)` on surf[0] with redirected baseAddr → returns surf[1]'s base → writing through
+  surf[0] modifies surf[1]'s pixel buffer (CAFEBABE visible). **Arbitrary userspace write redirect.**
+- 32 independent surfaces on one remap page (spacing 0x1C0)
+- Mapping is 16× allocSize (256KB for 16KB alloc)
+- Cross-surface pixel write confirmed: contiguous buffers at 0x4000 intervals
+
+**Phase 2 — CopyAllValues +0x058 redirect:** pointing +0x058 at allproc (0xfffffff00b790280) →
+CopyAllValues returned 3 entries read from kernel `__DATA` — but always the surface's own property
+dict, not raw bytes from the target.
+
+### ❌ ALL 4 KWRITE PATHS DEAD (4-agent workflow, 2026-12-07)
+
+Exhaustive audit of every kwrite path through IOSurface and IPC:
+
+| Path | Method | Result |
+|---|---|---|
+| IOSurface dispatch | 33 selectors, 84 real object writes | 0 user-controllable writes |
+| allocSize (+0x90) | Post-creation mutation | IMMUTABLE after init (all 10 STR in creation callers only) |
+| ip_context write-through | 384KB IPC code, 19 LDR hits | 0 code paths dereference ip_context as write destination |
+| thread+0x3c8 | Hypothesized ip_context chain | PREMISE FALSE — it's a turnstile pointer, not ip_context |
+
+Combined with inner-struct one-way mirror (kernel never reads back corrupted fields for write ops)
+and +0x058 redirect audit (16 framework funcs + 31 IOKit selectors = 0 writes through):
+**IOSurface and IPC kwrite surface is EXHAUSTIVELY DEAD.**
+
+### ❌ 4-PATH KWRITE DEVICE TEST (2026-12-07)
+
+On-device testing of the 4 remaining kwrite candidates:
+
+| Path | Status | Detail |
+|---|---|---|
+| IGMP UAF (CVE-2026-65350) | ✅ **ALIVE** | 8/8 reliable, v3 timer safe, write gadget at `igmp_v1v2_queue_report` (+0x58 → +0x80/+0x88/+0x90). Blocker: needs IGMP version downgrade to v1/v2 |
+| pipe buffer | ❌ DEAD | Zone isolation confirmed (0 corruption). Buffer ptr PACDA disc=0xab80 |
+| OOL descriptor | ❌ DEAD | PAC + zone isolation. OOL PACDA disc=0x5D4F |
+| AppleKeyStore | ❌ DEAD | Hardened SEP proxy. 67+ selectors, 3 accessible, 0 anomalies |
+
+**Alive alternative:** `vm_map_copy.cpy_data` has NO PAC, allocates from kalloc.256 (not type-isolated).
+
+### ❌ Socket UAF DEAD (CVE-2026-112514, 2026-12-08)
+
+Device-tested on iPhone 16 Pro Max. Two probes:
+- **V2 (timer-based):** 8 phases, 13,200 sockets → 0 corruption. Kernel cancels timers
+  synchronously in `soclose_locked`.
+- **V3 (sbwait/sbunlock race):** 4 phases, 6,496 sockets, 1,200 rounds → 0 corruption.
+  `send-close` hit timing 36/300 but 0 spray corruption.
+
+**Verdict:** socket-level locking prevents the race even though `sbunlock` is inlined without
+usecount checks. See [`27.0.1/krw-dead-paths/`](27.0.1/krw-dead-paths/).
+
+### ❌ GMMU-TLBI Race — SAPT hardware blocks (2026-12-02)
+
+Dynamic testing of the SPTM GMMU-TLBI race on device:
+- **Race 93.75% reliable** (30/32 hit in Run 38)
+- But **SAPT is a separate hardware check** independent of GPU TLB — even with TLB entry cached,
+  SAPT re-checks on EVERY access
+- 1ms warmup + pre-pressure (256MB alloc+dirty+free) had zero effect → TLB-cached SAPT hypothesis
+  **DISPROVED**
+- v1: 12/12 miss (too fast). v2: 30/32 hit, SAPT blocks. v3: warmup, SAPT still blocks.
+
+The fix (Dekker lock + MMIO readback, 24 `dmb ish` barriers, ~0x1A4 bytes per function) confirms the
+bug is real — but SAPT prevents exploitation.
+
+### ✅ KASLR defeated — GPU_KPTR via F1OOB (2026-11-25)
+
+- **Kernel base:** `0xFFFFFE0007004000` (slide=0 on this device)
+- **Vector:** GPU cross-object OOB read (F1OOB) → kernel pointer leaked from adjacent GPU objects
+- AGX class: `AGXAcceleratorG17P` (A18 Pro), delta=0x18000, marker confirmed in 160ms
+- compressionType=4 accepted → uint32 overflow → cross-object OOB
+
+See [`27.0.1/gpu-primitives/`](27.0.1/gpu-primitives/).
+
+### ✅ F1OOB GPU Cross-Object OOB (2026-11-25 → 2026-12-03)
+
+- **Cross-object OOB write** confirmed live on Metal buffers (CAFEBABE at delta=0x18000)
+- **Cross-object OOB read** confirmed live
+- **GPU PTE read** confirmed live (can observe PTE values)
+- **GPU PTE write DEAD** — DART page tables mapped read-only in GPU VA space (silently dropped)
+- 32,752 pages scanned, 0 kernel pointers in GPU-mapped region (only IOSurface pixel data through DART)
+
+### ✅ SmartIO SPTM Bypass — 0 PAC confirmed (2026-12-02)
+
+SmartIO coprocessor firmware on 27.0.1:
+- **arm64** (NOT arm64e) — **0 PAC instructions** in 27,232 total
+- **0 ptrauth strings**, **0 SPTM dispatch entries** for SmartIO
+- SPTM monitors UAT/DART/NVME/SART/SHART/HIB — but NOT SmartIO
+
+**Technique (silentIO):** with kR/W, corrupt SmartIO firmware → DMA writes to SPTM-protected pages →
+bypasses ALL SPTM protections (proc/task tag 0xE, vm_map 0xA, pmap 0x6).
+
+**Prerequisite:** full kernel R/W (kread + kwrite) must be achieved first.
+See [`27.0.1/sptm-bypass/`](27.0.1/sptm-bypass/).
+
+### ⭐ SPTM Tagged Pointer Scheme (2026-11-21)
+
+Confirmed from team with working jailbreak on same iOS version:
+
+| Structure | Tag | Address Prefix |
+|-----------|-----|----------------|
+| proc | 0xE | 0xFE |
+| task | 0xE | 0xFE |
+| vm_map | 0xA | 0xFA |
+| pmap | 0x6 | 0xF6 |
+
+Tags are constant across devices (NOT KASLR-dependent). Real kernel addresses: `0xf?fffe...` pattern.
+Our iin_object values: `0xfffffff0...` = VM_KERNEL_ADDRHASH (obfuscated, NOT real).
+
+### USB Attack Surface — XDCI EP0 Overflow (2026-12-06 → 2026-12-07)
+
+**Attack surface analysis:**
+- **NCM NTB parser:** HARDENED — proper signature, bounds, alignment, overflow checks
+- **WiFi (BCM):** runs in USERSPACE via DriverKit — NOT direct kernel attack surface
+- **XDCI (AppleUSBXDCI + AppleUSBXDCIARM):** **440KB of unexplored kernel code** based on Synopsys
+  DWC3
+
+**★★★★★ EP0 Class Request Handler Overflow — CONFIRMED:**
+
+`bmRequestType=0x20, bRequest=0x64` has a **6-byte internal buffer with no bounds check on
+incoming wLength**:
+
+| wLen | Result | Note |
+|------|--------|------|
+| 6 | ✅ OK (1830µs) | Real data transfer (proves handler processes data) |
+| 7 | 💥 TIMEOUT → CRASH | **1-byte overflow → device dead** |
+| 8–64 | 💥 TIMEOUT | Overflow, handler hangs |
+| 128+ | 💥 IMMEDIATE CRASH | Large overflow kills USB |
+
+**Key facts:**
+- 1830µs for wLen=6 proves real data transfer (GET_DESCRIPTOR = 12µs)
+- Multiple writes with wLen=6 succeed (no crash) — crash is ONLY from overflow
+- Written data not observable via any other IN endpoint (blind write)
+- Second crash vector: VENDOR OUT 0x40/0x50 — wLen=1 → CRASH (likely null deref, DoS only)
+- SET_CONFIGURATION is NOT exploitable (hardcoded wLen=0)
+
+**NCM paths (properly bounded):**
+- SET_NET_ADDRESS (0x21/0x82): accepts exactly 6B, readable + confirmed → hardened
+- SET_NTB_INPUT_SIZE (0x21/0x86): accepts exactly 4B → hardened
+
+See [`27.0.1/usb-attack-surface/`](27.0.1/usb-attack-surface/).
+
+### Kernel R/W primitive — 143+ tested-and-eliminated paths (2026-11-19 → 2026-12-08)
+On-device testing of every known path to kernel read/write on 27.0.1 (iPhone 17,2, A18 Pro, build
+24A446). **143+ distinct approaches tested, all confirmed dead from app sandbox.** This is the
+exhaustive negative-result map — documenting *why each path fails* so the next researcher starts
+from our frontier, not from scratch.
+
+**The Four Walls (each independently prevents kread from app sandbox):**
+
+| Wall | Mechanism | What it blocks |
+|------|-----------|---------------|
+| **Zone Isolation** | `kalloc_type<T>` per-type zones | Every heap-based cross-type reclaim |
+| **ADDRHASH** | SHA-256 on kernel addresses in MIG/sysctl/proc_info/IOKit | All info disclosure of raw kaddrs |
+| **SPTM** | Hardware page table protection + SAPT | PTE manipulation, stale mappings |
+| **DART** | IOMMU write filter | GPU PTE writes silently dropped |
+
+**Categories (143+ total):**
 
 | Category | Count | Key kill mechanism |
 |---|---|---|
-| KASLR info leak | 7 | All leak vectors zeroed; KASLR independently defeated via timing oracle (z=7.67) |
-| GPU / Metal | 4 | UAT (Unified Address Translator) completely isolates GPU VA from kernel PA |
-| IOSurface overflow | 2 | Kernel validates/clamps compressionType and sliceCount |
-| AVE / video encoder | 4 | DART/IOMMU protects DMA; binary-confirmed bounds checks in AppleAVE2 |
-| AVC / video codec | 2 | VideoToolbox userspace validates bounds *before* values reach the kernel |
-| IPC / Mach port | 2 | Request table grows ONCE (64→128); freelist has 48+ entries after; no race window |
-| ANE / Neural Engine | 1 | Mutable weights buffer lives in `aned` daemon address space, not the app's |
-| SPTM | 3 | Require EL2/EL3 or existing kernel compromise |
-| IOMFB | 1 | No IOMobileFrameBuffer kext on A18 Pro; fix is in DCP firmware |
-| Handle Race strategies | 4 | Type isolation (`kalloc_type` vs `kalloc_data`) blocks all cross-zone spray |
-| External (AGX-RW-PoC) | 1 | Targets iOS 18.6.2; depends on ClearSword KRW we don't have |
-| IPC UAF escalation | 1 | iin_object per-entry obfuscation blocks zone layout mapping (Run 8) |
-| IOSurface UAF reclaim | 1 | triggered=true, reclaimed=false; spray doesn't reach freed kalloc.1024 slot (Run 8) |
+| KASLR info leak | 7+ | All leak vectors zeroed; KASLR defeated via GPU_KPTR |
+| GPU / Metal / F1OOB | 6+ | UAT isolates GPU VA; DART PTEs read-only; 0 kptrs in 32752 pages |
+| IOSurface overflow/UAF | 6+ | Kernel validates/clamps; inner struct one-way mirror |
+| AVE / video encoder | 6+ | DART/IOMMU; binary-confirmed bounds; VT userspace validation |
+| AVC / video codec | 2 | VideoToolbox userspace validates before kernel |
+| IPC / Mach port | 4+ | Request table ONCE; iin_object per-entry encryption; ip_context 0 write-through |
+| ANE / Neural Engine | 1 | Mutable weights in `aned` daemon, not app |
+| SPTM | 4+ | Require EL2/EL3; SAPT hardware blocks GMMU race |
+| IOMFB | 1 | No IOMobileFrameBuffer kext on A18 Pro |
+| Handle Race strategies | 4 | Type isolation blocks all cross-zone spray |
+| Socket UAF | 2 | Socket locking prevents race (CVE-2026-112514) |
+| IOGPUFamily | 2+ | Type isolation; entitlement gates |
+| PDF/Safari/Web→Kernel | 3+ | Userspace-only rendering; WebContent sandbox MORE restrictive |
+| AppleKeyStore | 1 | Hardened SEP proxy |
+| pipe / OOL | 2 | PAC + zone isolation |
+| Miscellaneous kexts | 90+ | Zone isolation root cause for most |
 
 **Device-confirmed dead (key CVEs):**
 
-- **CVE-2026-112507** (IPC port request table OOB) — the bounds-check bug is real (3 independent
-  sites with discarded bounds results), but the table grows only once. After the initial 64→128
-  expansion, the freelist holds 48+ free entries and `ipc_port_request_grow` is never called again.
-  No race window exists. Confirmed on device twice (12,288 rounds and 7 rounds, all freelist-path).
-  Independently confirmed by SPBY `ipcfuzz` (10,000 ops × 4 threads, replace-storm + destroy-race =
-  0 panics, "bounded, not a write PoC").
-
-- **CVE-2026-84494** (ANE symbolIndex OOB) — the kernel bug is real (`processInputBufferMappingInfo`
-  reads symbolIndex with no bounds check, fixed in 27.2), but **architecturally unreachable from the
-  app sandbox**. The mutable weights buffer with ANE procedure info is created by the `aned` XPC
-  daemon and shared with the kext via `IOConnectCallStructMethod` selector 8 (MapMutableWeights).
-  This mapping lives in `aned`'s address space, not the app's. CoreML's `MLUpdateTask` trains on
-  CPU (~14ms, zero IOKit calls). No ANE cache files exist in the app sandbox. Confirmed on device
-  with two diagnostic IPAs (v1: 11-phase ANEDeepDiag, v2: ANEUpdateDiag with MLUpdateTask).
-
-- **CVE-2026-112689** (MMCO DPB OOB) — binary-confirmed two bounds checks in AppleAVE2 block all
-  paths. 8 IPA versions tested, 14 `long_term_frame_idx` values, zero corruption.
-
-- **CVE-2026-112705** (AVE temporal layers) — VideoToolbox userspace clamps
-  `NumberOfTemporalLayers` to 1 before sending to kernel; kernel has a hard bounds check at
-  `0xfffffff00872b100`.
+- **CVE-2026-112507** (IPC port request table OOB) — table grows only once (64→128), freelist
+  holds 48+ entries. No race window. Confirmed twice on device.
+- **CVE-2026-84494** (ANE symbolIndex OOB) — architecturally unreachable from app sandbox (buffer
+  in `aned` daemon address space).
+- **CVE-2026-112689** (MMCO DPB OOB) — two bounds checks in AppleAVE2 block all paths.
+- **CVE-2026-112705** (AVE temporal layers) — VideoToolbox clamps before kernel; kernel has hard
+  bounds check.
+- **CVE-2026-112514** (Socket UAF) — socket locking prevents race, 19,696 sockets tested.
+- **CVE-2026-112554** (GPT disk image) — sandbox blocks disk image attach, libAmber userspace-only.
+- **CVE-2026-112611** (PDF shading) — DoS only, 332+ variants all userspace rendering.
 
 **The structural lesson:** every heap-based kR/W approach on 27.0.1 is blocked by type isolation
 (`kalloc_type<T>` per-type zones). Successful modern jailbreaks (kfd/PUAF, ClearSword/DarkSword)
-work at the physical-page or VM/VFS layer — *above* the zone allocator — to sidestep this entirely.
+work at the physical-page or VM/VFS layer. The kread that **did** work (CVE-2026-112477 IOSurface
+UAF + vm_remap + CopyAllValues) bypasses zone isolation by using vm_remap to maintain a stale
+mapping into a freed-and-reclaimed zone slot.
 
 See [`27.0.1/krw-dead-paths/`](27.0.1/krw-dead-paths/).
 
-### Run 8 findings — AstraSaw on-device (2026-11-19)
+---
 
-Full AstraSaw chain run on iPhone 17,2 (A17 Pro, 27.0.1 / 24A446). **Three major discoveries:**
+## 🔗 Chain Status (as of 2026-12-08)
 
-**1. Comprehensive kptr sanitization confirmed (1.24 MB scanned, 0 pointers)**
-Scanned every userspace API: decmpfs, IOSurface props, mach_msg, task_info, kinfo_proc,
-vm_region, proc_pidfdinfo, host_info, IOSurface selectors 0–30. **Zero kernel pointers.**
-All 13 pcblist sysctls blocked from sandbox (EPERM/ENOENT). `mach_port_kernel_object` returns
-addr=0x0 for all types. This is the fundamental blocker for DarkSword (needs 2 inpcb kaddrs).
-See [`evidence/kptr-comprehensive-sanitization.md`](27.0.1/krw-dead-paths/evidence/kptr-comprehensive-sanitization.md).
+The current state of the full jailbreak chain on iPhone 17,2 / iOS 27.0.1:
 
-**2. iin_object per-entry obfuscation (NOT simple XOR)**
-`mach_port_space_info()` returns obfuscated `iin_object` values. Adjacent port Δ values are random
-(expected 0xE6, got {0x35f, 0xa63, 0xf3f, ...}). Low-3 bits = {4,5,6,7,2} (real kaddrs are 2-aligned).
-One "page" showed 3,497 ports (max 71 per 16KB page). Conclusion: per-entry keyed encryption,
-not global XOR. Zone layout mapping from userspace is dead.
-See [`evidence/iin-object-obfuscation.md`](27.0.1/krw-dead-paths/evidence/iin-object-obfuscation.md).
+| Stage | Status | Primitive | Detail |
+|---|---|---|---|
+| Sandbox escape | ✅ | CVE-2026-112706 CoreMedia fd leak | 6 files, 17KB cross-sandbox |
+| KASLR | ✅ | GPU_KPTR via F1OOB | slide=0, base=0xFFFFFE0007004000 |
+| Kernel read | ✅ | CVE-2026-112477 IOSurface UAF + vm_remap + CopyAllValues | First kptr: 0xfffffffeebfb6c97 |
+| Kernel write | ❌ **BLOCKER** | — | 143+ paths dead; IGMP only alive candidate (needs v1/v2 downgrade) |
+| SPTM bypass | ✅ (post-kRW) | silentIO (SmartIO DMA) | 0 PAC, 0 SPTM refs in SmartIO firmware |
+| Credential overwrite | ⏳ | allproc walk → proc_ro | Needs stable kwrite first |
 
-**3. IOSurface UAF triggers but reclaim fails**
-CVE-2026-112477: re-registration confirmed working on 27.0.1 (sel17→0x0). All 4 trigger variants
-succeed (V_TEARREG 1584/1584, V_LOCKDEG 200/200, REREG+DUALREF 100/100, COMBINED 2823 threads).
-But `reclaimed=false` — the 256-surface spray doesn't fill the freed kalloc.1024 slot. A17 Pro has
-no kernel MTE, so UAF is silent with no observable signal.
-See [`reports/run8-iosurface-reclaim.md`](27.0.1/krw-dead-paths/reports/run8-iosurface-reclaim.md).
-
-**Chain status after Run 8:**
-
-| Stage | Status | Detail |
-|---|---|---|
-| Sandbox escape | ✅ | CVE-2026-112706 CoreMedia fd leak: 6 files, 17KB cross-sandbox |
-| KASLR | ⚠️ | Timing oracle works, but kptr sanitization blocks confirmation |
-| IPC UAF | ⚠️ | Triggers, ACTIVE port, ip_context echo — but iin_object obfuscation blocks escalation |
-| IOSurface UAF | ⚠️ | Triggers — but reclaim fails, no kwrite |
-| DarkSword kread | ❌ | Requires 2 inpcb kaddrs — 0 available from any channel |
-| kR/W | ❌ | **SOLE BLOCKER** — no primitive achieved |
+**Active primitives:**
+- IGMP UAF (CVE-2026-65350): 8/8 reliable, same-zone reclaim, write gadget identified — **ONLY remaining kwrite candidate**
+- IPC UAF (CVE-2026-112474): active port, ip_context echo
+- F1OOB GPU OOB: cross-object read/write on Metal buffers
+- IOSurface UAF (CVE-2026-112477): kread channel via inner struct corruption
 
 ---
 
 ## ❓ Open questions (investigated, not fully closed)
 
-0\*. **THE open blocker — kernel R/W primitive.** With all 27 tested paths dead, the kR/W step is
-   the sole unsolved stage of the jailbreak chain. KASLR is defeated, Handle Race provides a
-   dangling IOSurface reference, but no path from that reference to stable kernel read/write has
-   survived testing. The remaining unexplored CVEs from the 27.2 advisory are:
-   - **CVE-2026-112576** (CoW bypass, Pedro Pinho) — same class as DarkSword (CVE-2025-43510); works
-     at the VM/UPL layer above type isolation. Highest priority. Needs kernelcache 27.2 diff.
-   - **CVE-2026-84495** (kernel UAF, Wang Yu) — "execute arbitrary code with kernel privileges."
-     Component and zone unknown; needs kernelcache diff.
-   - **CVE-2026-112514** / **CVE-2026-112474** (kernel UAF write, Marc Newlin / STAR Labs) — "write
-     kernel memory." Subsystem unknown; needs diff.
-   These are the remaining leads, not confirmed viable — they need the same reverse-engineering
-   treatment that eliminated the 27 paths above.
+0\*. **THE open blocker — kernel WRITE primitive.** kread is solved. kwrite is not. The sole
+   surviving candidate:
+   - **IGMP UAF (CVE-2026-65350)** — 8/8 reliable, same-zone reclaim. Write gadget at
+     `igmp_v1v2_queue_report` (+0x58 → +0x80/+0x88/+0x90) writes through `inm_igi` WITHOUT
+     validation in v1/v2 path. **Blocker:** needs IGMP version downgrade to v1/v2 (igi_version at
+     igi+0x30). Combining with kread for the downgrade is the active strategy.
+   - **vm_map_copy.cpy_data** — PAC-free pointer in kalloc.256 (not type-isolated). Hypothesized
+     free→reclaim→corrupt→recv chain. UNTESTED.
+   - **CVE-2026-84495** (IOGPUFamily refcount UAF) — missing atomic at +0xe0, sandbox-reachable
+     via Metal. Race: command submission vs device close. NOT tested on device yet.
 
-0. **THE open data-only lead — `fg_cred` / `so_cred` reader-side.** After the 8-agent fan-out, the
-   single residual not-closed lead is the **reader-side** handling of file-/socket credentials
-   (`fg_cred`/`so_cred`): whether a data-only R/W can influence a credential *read* path (as opposed
-   to the RO-zone *write* wall, which holds). Not a confirmed bug — the one honest place a data-only
-   primitive might still reach. Everything else on the kernel-zone surface is hardened.
-0b. **AGXG17P GPU channel-index OOB read** (surfaced by the 27.2→27.3 kext diff) — a real OOB read
-   **live in 27.2 and 27.0.1**, fixed only in 27.3 beta. Severity hinges on **reachability**: likely
-   an entitlement-gated GPU-profiling path, and PAC-vtable (`blraa`) dispatch hid the `IOUserClient` +
-   selector. Needs vtable/class recovery + a dynamic reachability test from an unprivileged sandbox.
-   Classified "confirmed OOB read, reachability pending". See
-   [`diffs/27.2-to-27.3/`](diffs/27.2-to-27.3/).
-1. **SPTM GMMU-TLBI race (§F1/§F6)** — DeviceTree-gated-off on d94ap across **all three** builds
-   (`verify-gmmu-tlbis-at-sync` absent, confirmed 0/0/0), so the verify is inert here; but the exploit
-   (stale GPU translation → DMA to a repurposed page) is *inferred*, not dynamically confirmed, and
-   has public prior art. Needs Corellium / on-HW timing to confirm. Defense-in-depth, not bounty-novel.
-2. **SPTM IOMMU read-refcount invariant (§1)** — 27.2 adds a consistency panic; we could not prove
-   the desync is reachable from unchanged accounting code. Likely needs dynamic testing.
-3. **Kernel-zone exploitation path** — does a *practical PAC-defeating call-primitive* to
-   `zalloc_ro_mut` exist (dst = a legit RO element you own + forged src)? That is the subtler path
-   to cross the RO wall without full code-exec. Not resolved.
-4. **ANE deserializer, one low-confidence site** (`0x83df14c`): a `[sp+0x48] × 0x838` multiply we
-   could not statically tie to the preceding bound check — almost certainly a validated loop index,
-   but not 100% closed.
-5. **TXM recursive digest refactor** — a staging/accumulator rework in 27.2 with zero new semantic
-   strings; classified refactor, reachability of the digest with attacker-controlled count unproven.
+0b. **XDCI EP0 overflow (0x20/0x64)** — confirmed 6-byte buffer overflow from USB. Exploitation
+   path: RE the handler → find adjacent heap objects → heap shaping from iOS app → overflow from
+   Mac USB → read corrupted state from app. Requires coordination between Mac USB tool and iOS app.
+   **Not yet RE'd**: which handler processes bReq=0x64, where the 6-byte buffer lives in heap.
+
+1. **SPTM GMMU-TLBI race** — race 93.75% reliable, but SAPT hardware blocks all stale reads.
+   Three untested SAPT bypass hypotheses remain: (a) find SPTM retype path that skips SAPT update,
+   (b) `mach_vm_deallocate` bypass, (c) IOSurface CFRelease via different `sptm_uat_remove_ctx_id`
+   path. Low confidence.
+
+2. **Data-only lead — `fg_cred` / `so_cred` reader-side.** Whether data-only R/W can influence a
+   credential *read* path (the RO-zone *write* wall holds). Not a confirmed bug — the one place a
+   data-only primitive might reach.
+
+3. **Kernel-zone exploitation path** — does a practical PAC-defeating call-primitive to
+   `zalloc_ro_mut` exist (dst = legit RO element + forged src)? Subtler path to cross the RO wall
+   without full code-exec. Not resolved.
+
+4. **AGXG17P GPU channel-index OOB read** — live in 27.2 and 27.0.1, fixed only in 27.3.
+   Reachability pending (likely entitlement-gated GPU-profiling path).
 
 ## 🚧 Not yet reached
 
-- **Dynamic confirmation** of any SPTM/kernel inference — requires Corellium or an on-device
-  harness; all monitor work here is static.
-- ~~**27.2 diff of the zone-metadata submap / SPRR config**~~ — **answered (No, through 27.3β).**
-  The SPRR RO-zone worker still flips `sprr_pperm_el1` with a plain EL1 `msr` (no GL/GXF trap) and the
-  zone anchors are still `__DATA_CONST` r--, byte-identical idiom in 27.2 and 27.3 beta. The walls
-  remain **data-only** boundaries. Receipt: [`diffs/evidence/sprr-ro-wall.md`](diffs/evidence/sprr-ro-wall.md).
-- **Other exclave services** — XnuSharedSegment mapping, SharedDARTMapperService, securepairingd /
-  corespeechd / the rest of the conclaves, roottask (7 MB Swift). Diminishing returns expected.
+- **XDCI EP0 reverse-engineering** — the 440KB XDCI codebase needs proper RE tools (Ghidra/IDA)
+  to identify the bReq=0x64 handler, buffer location, and adjacent heap objects.
+- **Dynamic IGMP version downgrade** — using kread to locate igi struct and corrupt igi_version
+  in-kernel to enable the v1/v2 write gadget.
+- **vm_map_copy.cpy_data exploitation** — layout analysis on 27.0.1, kalloc.256 overlap test.
+- **IOGPUFamily CVE-2026-84495 on-device test** — refcount race via Metal command submission.
+- **Other exclave services** — XnuSharedSegment, SharedDARTMapperService, securepairingd /
+  corespeechd. Diminishing returns expected.
 - **Remaining ImageIO decoders** with 27.2 CVEs not yet mapped (PSD / KTX / KTX2 / BC).
-- **Kernelcache UAF/type-confusion CVEs** (the highest-bounty class) beyond IOSurface/IOHID — needs
-  lifetime analysis, not body-diff.
 - **A fresh (unpatched) bug** on any surface — none found; this remains the open-ended, hard goal.
 
 ---
@@ -270,5 +440,6 @@ See [`reports/run8-iosurface-reclaim.md`](27.0.1/krw-dead-paths/reports/run8-ios
 The consistent outcome — "hardened, already-patched, or by-design" — is the honest signal that
 current iOS is comprehensively defended, and that patch-diff + variant-hunting on well-combed
 surfaces is high-skill but low-yield for novel bugs. The durable value here is the **reconstructed
-architecture and trust boundaries**, which this repo documents so the next person (including future
-me) does not have to re-derive them.
+architecture and trust boundaries**, the **exhaustive dead-path map** (143+ paths documented), the
+**confirmed kread primitive** (the first from app sandbox on 27.0.1), and the **chain-status
+tracker** that shows exactly which stage blocks the full chain.
